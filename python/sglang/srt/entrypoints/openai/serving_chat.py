@@ -18,7 +18,7 @@ from typing import (
     Optional,
 )
 
-from sglang.srt.runtime_context import get_model, get_serving
+from sglang.srt.runtime_context import get_disagg, get_model, get_serving
 
 
 class ThinkingMode(str, Enum):
@@ -63,6 +63,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionRequest,
     ChatCompletionResponse,
     ChatCompletionResponseChoice,
+    UsageInfo,
     ChatCompletionResponseStreamChoice,
     ChatCompletionStreamResponse,
     ChatCompletionTokenLogprob,
@@ -398,9 +399,433 @@ class OpenAIServingChat(OpenAIServingBase):
     _default_sampling_params_logged = False
 
     async def handle_request(self, request, raw_request):
+        if (
+            isinstance(request, ChatCompletionRequest)
+            and request.web_search_options is not None
+        ):
+            return await self._handle_chat_with_web_search(request, raw_request)
         if self._doc_splitter is not None:
             return await self._doc_splitter.handle_request(request, raw_request)
         return await super().handle_request(request, raw_request)
+
+    def set_tool_server(self, tool_server: Any) -> None:
+        self.tool_server = tool_server
+        self.supports_browsing = bool(
+            tool_server is not None
+            and (
+                self.web_search_backend is not None
+                or (
+                    callable(getattr(tool_server, "has_tool", None))
+                    and tool_server.has_tool("browser")
+                )
+            )
+        )
+
+    @property
+    def web_search_backend(self) -> Any:
+        if self.tool_server is None:
+            return None
+        getter = getattr(self.tool_server, "get_web_search_backend", None)
+        if callable(getter):
+            return getter()
+        tools = getattr(self.tool_server, "tools", None)
+        if isinstance(tools, dict) and "browser" in tools:
+            return getattr(tools["browser"], "client", None)
+        return None
+
+    def _validate_native_web_search(self, *, endpoint: str = "web_search") -> str | None:
+        from sglang.srt.entrypoints.search.web_tools import (
+            MISSING_BACKEND_ERROR,
+            MISSING_TOOL_PARSER_ERROR,
+        )
+
+        if self.web_search_backend is None:
+            return MISSING_BACKEND_ERROR
+        if not self.tool_call_parser:
+            return MISSING_TOOL_PARSER_ERROR
+        if get_disagg().disaggregation_mode != "null":
+            return f"{endpoint} is not supported with prefill-decode disaggregation"
+        return None
+
+    async def _handle_chat_with_web_search(
+        self,
+        request: ChatCompletionRequest,
+        raw_request: Request,
+    ):
+        from sglang.srt.entrypoints.search.web_tools import (
+            build_builtin_chat_tools,
+            build_url_citations,
+            execute_web_tool_calls,
+            extract_chat_web_tool_config,
+        )
+
+        err = self._validate_native_web_search(endpoint="web_search_options")
+        if err is not None:
+            return self.create_error_response(err)
+        if request.n and request.n > 1:
+            return self.create_error_response(
+                "web_search_options is only supported with n=1"
+            )
+        base_error = self._validate_request(request)
+        if base_error:
+            return self.create_error_response(base_error)
+
+        existing_names = {
+            t.function.name
+            for t in (request.tools or [])
+            if getattr(t, "function", None) is not None and t.function.name
+        }
+        config = extract_chat_web_tool_config(
+            request.web_search_options, existing_names
+        )
+        assert config is not None
+        builtin_tools = build_builtin_chat_tools(config)
+        user_tools = list(request.tools or [])
+        backend = self.web_search_backend
+
+        if request.stream:
+            return _ClosingStreamingResponse(
+                self._stream_chat_with_web_search(
+                    request,
+                    raw_request,
+                    config=config,
+                    user_tools=user_tools,
+                    builtin_tools=builtin_tools,
+                    backend=backend,
+                ),
+                media_type="text/event-stream",
+            )
+
+        working_messages = list(request.messages)
+        all_executions = []
+        total_prompt_tokens = 0
+        total_completion_tokens = 0
+        total_reasoning_tokens = 0
+        last_response: ChatCompletionResponse | None = None
+
+        for turn in range(config.max_turns + 1):
+            allow_builtins = turn < config.max_turns
+            turn_tools = user_tools + (builtin_tools if allow_builtins else [])
+            turn_tool_choice = (
+                request.tool_choice
+                if turn == 0 and allow_builtins
+                else ("auto" if turn_tools else "none")
+            )
+            turn_req = request.model_copy(
+                update={
+                    "messages": working_messages,
+                    "tools": turn_tools or None,
+                    "tool_choice": turn_tool_choice,
+                    "web_search_options": None,
+                }
+            )
+            try:
+                adapted, processed = self._convert_to_internal_request(
+                    turn_req, raw_request
+                )
+            except Exception as e:
+                return self.create_error_response(str(e))
+            resp = await self._chat_completion_response(
+                adapted, processed, raw_request
+            )
+            if not isinstance(resp, ChatCompletionResponse):
+                return resp
+
+            last_response = resp
+            if resp.usage is not None:
+                total_prompt_tokens += resp.usage.prompt_tokens or 0
+                total_completion_tokens += resp.usage.completion_tokens or 0
+                total_reasoning_tokens += resp.usage.reasoning_tokens or 0
+
+            if not resp.choices:
+                break
+            choice = resp.choices[0]
+            tool_calls = list(choice.message.tool_calls or [])
+            builtin_calls = [
+                tc for tc in tool_calls if config.kind_for_name(tc.function.name)
+            ]
+            client_calls = [
+                tc for tc in tool_calls if not config.kind_for_name(tc.function.name)
+            ]
+            if not builtin_calls or not allow_builtins:
+                break
+
+            executions = await execute_web_tool_calls(
+                backend,
+                [
+                    (tc.id, tc.function.name or "", tc.function.arguments)
+                    for tc in builtin_calls
+                ],
+                config,
+            )
+            all_executions.extend(executions)
+
+            if client_calls:
+                choice.message.tool_calls = client_calls
+                break
+
+            assistant_msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": choice.message.content,
+                "tool_calls": [tc.model_dump() for tc in builtin_calls],
+            }
+            if choice.message.reasoning_content:
+                assistant_msg["reasoning_content"] = choice.message.reasoning_content
+            working_messages.append(assistant_msg)
+            for ex in executions:
+                working_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": ex.call_id,
+                        "content": ex.formatted_output,
+                    }
+                )
+
+        assert last_response is not None
+        last_response.usage = UsageInfo(
+            prompt_tokens=total_prompt_tokens,
+            completion_tokens=total_completion_tokens,
+            total_tokens=total_prompt_tokens + total_completion_tokens,
+            reasoning_tokens=total_reasoning_tokens,
+        )
+        if last_response.choices and all_executions:
+            citations = build_url_citations(all_executions)
+            if citations:
+                last_response.choices[0].message.annotations = citations
+        return last_response
+
+    async def _stream_chat_with_web_search(
+        self,
+        request: ChatCompletionRequest,
+        raw_request: Request,
+        *,
+        config,
+        user_tools: list[Tool],
+        builtin_tools: list[Tool],
+        backend: Any,
+    ) -> AsyncGenerator[str, None]:
+        from sglang.srt.entrypoints.search.web_tools import execute_web_tool_calls
+
+        working_messages = list(request.messages)
+        total_prompt_tokens = 0
+        total_completion_tokens = 0
+        total_reasoning_tokens = 0
+        role_sent = False
+        stream_id = f"chatcmpl-{uuid.uuid4().hex}"
+        created = int(time.time())
+        final_finish_reason = "stop"
+        include_usage = bool(
+            request.stream_options and request.stream_options.include_usage
+        )
+
+        for turn in range(config.max_turns + 1):
+            allow_builtins = turn < config.max_turns
+            turn_tools = user_tools + (builtin_tools if allow_builtins else [])
+            turn_tool_choice = (
+                request.tool_choice
+                if turn == 0 and allow_builtins
+                else ("auto" if turn_tools else "none")
+            )
+            turn_req = request.model_copy(
+                update={
+                    "messages": working_messages,
+                    "tools": turn_tools or None,
+                    "tool_choice": turn_tool_choice,
+                    "web_search_options": None,
+                    "stream": True,
+                }
+            )
+            adapted, processed = self._convert_to_internal_request(
+                turn_req, raw_request
+            )
+
+            turn_content_parts: list[str] = []
+            turn_reasoning_parts: list[str] = []
+            tool_acc: dict[int, dict[str, Any]] = {}
+            tool_pending_frames: dict[int, list[dict[str, Any]]] = {}
+            tool_is_builtin: dict[int, bool] = {}
+            turn_finish_reason = "stop"
+
+            async for raw_chunk in self._generate_chat_stream(
+                adapted, processed, raw_request
+            ):
+                if not raw_chunk.startswith("data: "):
+                    continue
+                payload_str = raw_chunk[6:].strip()
+                if payload_str == "[DONE]":
+                    continue
+                try:
+                    chunk = orjson.loads(payload_str)
+                except ValueError:
+                    continue
+
+                if "error" in chunk:
+                    yield raw_chunk
+                    yield "data: [DONE]\n\n"
+                    return
+
+                chunk_usage = chunk.get("usage")
+                if isinstance(chunk_usage, dict):
+                    total_prompt_tokens += chunk_usage.get("prompt_tokens") or 0
+                    total_completion_tokens += chunk_usage.get("completion_tokens") or 0
+                    details = chunk_usage.get("completion_tokens_details") or {}
+                    total_reasoning_tokens += details.get("reasoning_tokens") or 0
+
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                c0 = choices[0]
+                if c0.get("finish_reason") is not None:
+                    turn_finish_reason = c0["finish_reason"]
+
+                delta = c0.get("delta") or {}
+                emit_delta: dict[str, Any] = {}
+                if delta.get("role") and not role_sent:
+                    emit_delta["role"] = delta["role"]
+                    role_sent = True
+                if delta.get("reasoning_content"):
+                    turn_reasoning_parts.append(delta["reasoning_content"])
+                    emit_delta["reasoning_content"] = delta["reasoning_content"]
+                if delta.get("content"):
+                    turn_content_parts.append(delta["content"])
+                    emit_delta["content"] = delta["content"]
+
+                tc_deltas = delta.get("tool_calls") or []
+                emitted_tc_deltas: list[dict[str, Any]] = []
+                for tc in tc_deltas:
+                    idx = tc.get("index", 0)
+                    acc = tool_acc.setdefault(
+                        idx, {"id": None, "name": "", "arguments": ""}
+                    )
+                    if tc.get("id"):
+                        acc["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        acc["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        acc["arguments"] += fn["arguments"]
+
+                    if idx not in tool_is_builtin:
+                        if acc["name"]:
+                            tool_is_builtin[idx] = (
+                                config.kind_for_name(acc["name"]) is not None
+                            )
+                            if not tool_is_builtin[idx]:
+                                emitted_tc_deltas.extend(
+                                    tool_pending_frames.pop(idx, [])
+                                )
+                                emitted_tc_deltas.append(tc)
+                            else:
+                                tool_pending_frames.pop(idx, None)
+                        else:
+                            tool_pending_frames.setdefault(idx, []).append(tc)
+                    elif not tool_is_builtin[idx]:
+                        emitted_tc_deltas.append(tc)
+
+                if emitted_tc_deltas:
+                    emit_delta["tool_calls"] = emitted_tc_deltas
+
+                if emit_delta:
+                    out_chunk = {
+                        "id": stream_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": request.model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": emit_delta,
+                                "logprobs": None,
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                    yield f"data: {orjson.dumps(out_chunk).decode()}\n\n"
+
+            builtin_calls = []
+            client_calls = []
+            for idx in sorted(tool_acc):
+                acc = tool_acc[idx]
+                call_id = acc["id"] or f"call_{uuid.uuid4().hex[:24]}"
+                entry = {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": acc["name"],
+                        "arguments": acc["arguments"],
+                    },
+                }
+                if config.kind_for_name(acc["name"]):
+                    builtin_calls.append(entry)
+                else:
+                    client_calls.append(entry)
+
+            final_finish_reason = turn_finish_reason
+            if not builtin_calls or not allow_builtins:
+                break
+
+            executions = await execute_web_tool_calls(
+                backend,
+                [
+                    (c["id"], c["function"]["name"], c["function"]["arguments"])
+                    for c in builtin_calls
+                ],
+                config,
+            )
+            if client_calls:
+                final_finish_reason = "tool_calls"
+                break
+
+            assistant_msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": "".join(turn_content_parts) or None,
+                "tool_calls": builtin_calls,
+            }
+            if turn_reasoning_parts:
+                assistant_msg["reasoning_content"] = "".join(turn_reasoning_parts)
+            working_messages.append(assistant_msg)
+            for ex in executions:
+                working_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": ex.call_id,
+                        "content": ex.formatted_output,
+                    }
+                )
+
+        final_chunk = {
+            "id": stream_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": request.model,
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {},
+                    "logprobs": None,
+                    "finish_reason": final_finish_reason,
+                }
+            ],
+        }
+        yield f"data: {orjson.dumps(final_chunk).decode()}\n\n"
+        if include_usage:
+            usage_chunk = {
+                "id": stream_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": request.model,
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": total_prompt_tokens,
+                    "completion_tokens": total_completion_tokens,
+                    "total_tokens": total_prompt_tokens + total_completion_tokens,
+                    "completion_tokens_details": {
+                        "reasoning_tokens": total_reasoning_tokens
+                    },
+                },
+            }
+            yield f"data: {orjson.dumps(usage_chunk).decode()}\n\n"
+        yield "data: [DONE]\n\n"
 
     def __init__(
         self,
@@ -409,6 +834,8 @@ class OpenAIServingChat(OpenAIServingBase):
     ):
         super().__init__(tokenizer_manager)
         self.template_manager = template_manager
+        self.tool_server = None
+        self.supports_browsing = False
         self.tool_call_parser = self.tokenizer_manager.config_value("tool_call_parser")
         self.reasoning_parser = self.tokenizer_manager.config_value("reasoning_parser")
         self.default_chat_template_kwargs = (

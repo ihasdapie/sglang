@@ -437,6 +437,9 @@ async def lifespan(fast_api_app: FastAPI):
 
             tool_server = NativeToolServer()
 
+    if tool_server is not None:
+        fast_api_app.state.openai_serving_chat.set_tool_server(tool_server)
+
     try:
         from sglang.srt.entrypoints.openai.serving_responses import (
             OpenAIServingResponses,
