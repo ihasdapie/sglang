@@ -78,12 +78,25 @@ class ExaClient:
             EXA_INTEGRATION_HEADER: EXA_INTEGRATION_NAME,
         }
 
-    def _search_payload(self, query: str) -> dict[str, Any]:
+    def _search_payload(
+        self,
+        query: str,
+        *,
+        num_results: int | None = None,
+        domains: list[str] | None = None,
+        exclude_domains: list[str] | None = None,
+    ) -> dict[str, Any]:
+        effective_num = self.config.num_results if num_results is None else num_results
+        effective_num = max(1, min(int(effective_num), 100))
         payload: dict[str, Any] = {
             "query": query,
-            "numResults": self.config.num_results,
+            "numResults": effective_num,
             "type": self.config.search_type,
         }
+        if domains:
+            payload["includeDomains"] = list(domains)
+        if exclude_domains:
+            payload["excludeDomains"] = list(exclude_domains)
         if self.config.include_highlights:
             payload["contents"] = {"highlights": True}
         return payload
@@ -94,8 +107,25 @@ class ExaClient:
             payload["highlights"] = True
         return payload
 
-    async def search(self, query: str) -> dict[str, Any]:
-        return await self._post("/search", self._search_payload(query))
+    async def search(
+        self,
+        query: str,
+        *,
+        num_results: int | None = None,
+        domains: list[str] | None = None,
+        exclude_domains: list[str] | None = None,
+        location: str | dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        del location  # Exa search API does not take a structured location parameter.
+        return await self._post(
+            "/search",
+            self._search_payload(
+                query,
+                num_results=num_results,
+                domains=domains,
+                exclude_domains=exclude_domains,
+            ),
+        )
 
     async def contents(self, urls: list[str]) -> dict[str, Any]:
         return await self._post("/contents", self._contents_payload(urls))

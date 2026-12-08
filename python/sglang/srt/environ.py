@@ -959,9 +959,14 @@ class Envs:
     # Tool calling and native web search
     # ===================================================================
     SGLANG_FORWARD_UNKNOWN_TOOLS = EnvBool(False)
-    # Native web search (Exa). EXA_API_KEY is the vendor BYOK credential
-    # (kept as-is, not renamed to SGLANG_*); the SGLANG_EXA_* knobs tune the
-    # request defaults for the built-in GPT-OSS web_search tool.
+    # Native web search. Epochal is the default provider when EPOCHAL_API_KEY
+    # is set; Exa remains supported via EXA_API_KEY or
+    # SGLANG_WEB_SEARCH_PROVIDER=exa. Vendor BYOK credentials are kept as-is
+    # (not renamed to SGLANG_*) and marked secret so they are never exported.
+    SGLANG_WEB_SEARCH_PROVIDER = EnvStr(None)
+    EPOCHAL_API_KEY = EnvStr(None, secret=True)
+    SGLANG_EPOCHAL_NUM_RESULTS = EnvInt(10)
+    SGLANG_EPOCHAL_BASE_URL = EnvStr("https://api.epochal.com")
     EXA_API_KEY = EnvStr(None, secret=True)
     SGLANG_EXA_NUM_RESULTS = EnvInt(10)
     SGLANG_EXA_SEARCH_TYPE = EnvStr("auto")

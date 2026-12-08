@@ -174,11 +174,14 @@ class DemoToolServer(ToolServer):
     async def get_tool_session(self, tool_name: str):
         yield self.tools[tool_name]
 
-    async def aclose(self):
+    def get_web_search_backend(self):
         browser = self.tools.get("browser")
-        exa_client = getattr(browser, "exa_client", None) if browser else None
-        if exa_client is not None:
-            await exa_client.close()
+        return getattr(browser, "client", None) if browser else None
+
+    async def aclose(self):
+        client = self.get_web_search_backend()
+        if client is not None:
+            await client.close()
 
 
 class NativeToolServer(DemoToolServer):
