@@ -46,14 +46,31 @@ class TestWebSearchProviderSelection(unittest.TestCase):
         self.assertEqual(SUPPORTED_WEB_SEARCH_PROVIDERS[0], "epochal")
         self.assertEqual(SUPPORTED_WEB_SEARCH_PROVIDERS, ("epochal", "exa"))
 
-    def test_auto_selection_prefers_epochal_and_keeps_exa_working(self):
+    def test_default_selection_always_uses_epochal_without_exa_fallback(self):
+        # With no keys set, Epochal keyless free tier is enabled by default.
         with (
             envs.SGLANG_WEB_SEARCH_PROVIDER.override(None),
             envs.EPOCHAL_API_KEY.override(None),
             envs.EXA_API_KEY.override(None),
         ):
-            self.assertFalse(has_native_web_search_config())
-            self.assertIsNone(create_web_search_backend())
+            self.assertTrue(has_native_web_search_config())
+            backend = create_web_search_backend()
+            self.assertIsInstance(backend, EpochalClient)
+            self.assertEqual(backend.api_key, "keyless")
+            self.assertTrue(backend.is_keyless)
+
+        # Even if EXA_API_KEY is set, default (unset provider) still uses
+        # Epochal keyless rather than falling back to Exa.
+        with (
+            envs.SGLANG_WEB_SEARCH_PROVIDER.override(None),
+            envs.EPOCHAL_API_KEY.override(None),
+            envs.EXA_API_KEY.override("exa-key"),
+        ):
+            self.assertTrue(has_native_web_search_config())
+            backend = create_web_search_backend()
+            self.assertIsInstance(backend, EpochalClient)
+            self.assertEqual(backend.api_key, "keyless")
+            self.assertTrue(backend.is_keyless)
 
         with (
             envs.SGLANG_WEB_SEARCH_PROVIDER.override(None),
@@ -63,6 +80,8 @@ class TestWebSearchProviderSelection(unittest.TestCase):
             self.assertTrue(has_native_web_search_config())
             backend = create_web_search_backend()
             self.assertIsInstance(backend, EpochalClient)
+            self.assertEqual(backend.api_key, "ep-key")
+            self.assertFalse(backend.is_keyless)
 
         # When both keys are set without an explicit override, Epochal wins.
         with (
@@ -72,18 +91,9 @@ class TestWebSearchProviderSelection(unittest.TestCase):
         ):
             backend = create_web_search_backend()
             self.assertIsInstance(backend, EpochalClient)
+            self.assertFalse(backend.is_keyless)
 
-        # Exa-only deployments keep working without changes.
-        with (
-            envs.SGLANG_WEB_SEARCH_PROVIDER.override(None),
-            envs.EPOCHAL_API_KEY.override(None),
-            envs.EXA_API_KEY.override("exa-key"),
-        ):
-            self.assertTrue(has_native_web_search_config())
-            backend = create_web_search_backend()
-            self.assertIsInstance(backend, ExaClient)
-
-    def test_explicit_provider_selection_and_validation(self):
+    def test_explicit_provider_selection_disable_and_validation(self):
         with (
             envs.SGLANG_WEB_SEARCH_PROVIDER.override("exa"),
             envs.EPOCHAL_API_KEY.override("ep-key"),
@@ -92,13 +102,26 @@ class TestWebSearchProviderSelection(unittest.TestCase):
             backend = create_web_search_backend()
             self.assertIsInstance(backend, ExaClient)
 
+        # Explicit epochal without EPOCHAL_API_KEY uses keyless free tier,
+        # even if EXA_API_KEY is set.
         with (
             envs.SGLANG_WEB_SEARCH_PROVIDER.override("epochal"),
             envs.EPOCHAL_API_KEY.override(None),
             envs.EXA_API_KEY.override("exa-key"),
         ):
-            with self.assertRaisesRegex(ValueError, "EPOCHAL_API_KEY is required"):
-                create_web_search_backend()
+            backend = create_web_search_backend()
+            self.assertIsInstance(backend, EpochalClient)
+            self.assertEqual(backend.api_key, "keyless")
+            self.assertTrue(backend.is_keyless)
+
+        for disabled in ("none", "off", "disabled", "NONE"):
+            with (
+                envs.SGLANG_WEB_SEARCH_PROVIDER.override(disabled),
+                envs.EPOCHAL_API_KEY.override("ep-key"),
+                envs.EXA_API_KEY.override("exa-key"),
+            ):
+                self.assertFalse(has_native_web_search_config())
+                self.assertIsNone(create_web_search_backend())
 
         with (
             envs.SGLANG_WEB_SEARCH_PROVIDER.override("exa"),
@@ -260,7 +283,85 @@ class TestEpochalClientAndBrowserTool(unittest.IsolatedAsyncioTestCase):
         finally:
             await runner.cleanup()
 
+    async def test_epochal_keyless_sends_reserved_key_and_formats_429(self):
+        seen_keys: list[str] = []
+
+        async def handle_search(request: web.Request):
+            seen_keys.append(request.headers.get("x-api-key", ""))
+            return web.json_response(
+                {
+                    "request_id": "req_keyless",
+                    "results": [
+                        {
+                            "title": "Free Tier",
+                            "url": "https://epochal.com",
+                            "snippet": "Keyless works.",
+                        }
+                    ],
+                }
+            )
+
+        async def handle_fetch(request: web.Request):
+            seen_keys.append(request.headers.get("x-api-key", ""))
+            return web.json_response(
+                {
+                    "error": {
+                        "type": "rate_limit_exceeded",
+                        "message": (
+                            "Keyless rate limit reached for your IP address. "
+                            "Retry in 1 second, or send an API key in the "
+                            "x-api-key header for higher limits: "
+                            "https://console.epochal.com."
+                        ),
+                    }
+                },
+                status=429,
+            )
+
+        runner, base_url = await _start_mock_server(
+            {"/v1/search": handle_search, "/v1/fetch": handle_fetch}
+        )
+        try:
+            client = EpochalClient(base_url=base_url)
+            self.assertTrue(client.is_keyless)
+            self.assertEqual(client.api_key, "keyless")
+            try:
+                res = await client.search("sglang")
+                self.assertEqual(res["requestId"], "req_keyless")
+                with self.assertRaisesRegex(
+                    EpochalClientError, "Keyless rate limit reached.*EPOCHAL_API_KEY"
+                ):
+                    await client.fetch("https://epochal.com")
+                self.assertEqual(seen_keys, ["keyless", "keyless"])
+            finally:
+                await client.close()
+        finally:
+            await runner.cleanup()
+
     async def test_native_tool_server_initializes_epochal_and_closes(self):
+        with (
+            envs.SGLANG_WEB_SEARCH_PROVIDER.override(None),
+            envs.EPOCHAL_API_KEY.override(None),
+            envs.EXA_API_KEY.override(None),
+        ):
+            server = NativeToolServer()
+            self.assertTrue(server.has_tool("browser"))
+            self.assertFalse(server.has_tool("python"))
+            backend = server.get_web_search_backend()
+            self.assertIsInstance(backend, EpochalClient)
+            self.assertTrue(backend.is_keyless)
+            await server.aclose()
+
+        with (
+            envs.SGLANG_WEB_SEARCH_PROVIDER.override("none"),
+            envs.EPOCHAL_API_KEY.override(None),
+            envs.EXA_API_KEY.override(None),
+        ):
+            server = NativeToolServer()
+            self.assertFalse(server.has_tool("browser"))
+            self.assertIsNone(server.get_web_search_backend())
+            await server.aclose()
+
         with (
             envs.SGLANG_WEB_SEARCH_PROVIDER.override(None),
             envs.EPOCHAL_API_KEY.override("ep-key"),
@@ -269,7 +370,9 @@ class TestEpochalClientAndBrowserTool(unittest.IsolatedAsyncioTestCase):
             server = NativeToolServer()
             self.assertTrue(server.has_tool("browser"))
             self.assertFalse(server.has_tool("python"))
-            self.assertIsInstance(server.get_web_search_backend(), EpochalClient)
+            backend = server.get_web_search_backend()
+            self.assertIsInstance(backend, EpochalClient)
+            self.assertFalse(backend.is_keyless)
             await server.aclose()
 
 

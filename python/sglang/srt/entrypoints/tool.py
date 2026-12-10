@@ -31,12 +31,19 @@ class HarmonyBrowserTool(Tool):
         self.enabled = client is not None
         if client is None:
             print_warning_once(
-                "Neither EPOCHAL_API_KEY nor EXA_API_KEY is set, browsing is disabled"
+                "Native web search is disabled (SGLANG_WEB_SEARCH_PROVIDER=none), "
+                "browsing is disabled"
             )
             return
 
         self.client = client
-        print_info_once("Browser tool initialized")
+        if getattr(client, "is_keyless", False):
+            print_info_once(
+                "Browser tool initialized using Epochal keyless free tier "
+                "(shared, rate-limited; set EPOCHAL_API_KEY for higher limits)"
+            )
+        else:
+            print_info_once("Browser tool initialized")
 
     async def get_result(self, context: "ConversationContext") -> Any:
         from openai_harmony import Author, Message, Role, TextContent

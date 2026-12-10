@@ -63,16 +63,33 @@ def _normalize_epochal_location(location: str | dict[str, Any] | None) -> Any:
     return None
 
 
+def _extract_error_message(response_text: str) -> str:
+    """Return the human-readable error message from an Epochal JSON error body."""
+    try:
+        parsed = msgspec.json.decode(response_text)
+    except Exception:
+        return response_text
+    if isinstance(parsed, dict):
+        err = parsed.get("error")
+        if isinstance(err, dict) and isinstance(err.get("message"), str):
+            return err["message"]
+        if isinstance(parsed.get("message"), str):
+            return parsed["message"]
+    return response_text
+
+
 class EpochalClient:
     def __init__(
         self,
-        api_key: str,
+        api_key: Optional[str] = None,
         *,
         config: Optional[EpochalSearchConfig] = None,
         base_url: Optional[str] = None,
         timeout: float = 30.0,
     ):
-        self.api_key = api_key
+        resolved_key = (api_key or "").strip() or "keyless"
+        self.api_key = resolved_key
+        self.is_keyless = self.api_key == "keyless"
         self.config = config or EpochalSearchConfig()
         raw_base = (
             base_url or envs.SGLANG_EPOCHAL_BASE_URL.get() or EPOCHAL_API_BASE_URL
@@ -246,15 +263,27 @@ class EpochalClient:
             headers=self._headers(),
         ) as response:
             response_text = await response.text()
-            if response.status == 401:
-                raise EpochalClientError(
-                    "Epochal API returned HTTP 401. Check EPOCHAL_API_KEY on the "
-                    f"SGLang server: {response_text}"
-                )
             if response.status >= 400:
+                detail = _extract_error_message(response_text)
+                if response.status == 401:
+                    if self.is_keyless:
+                        raise EpochalClientError(
+                            "Epochal API returned HTTP 401 in keyless mode. Set "
+                            "EPOCHAL_API_KEY on the SGLang server "
+                            f"(https://console.epochal.com/keys): {detail}"
+                        )
+                    raise EpochalClientError(
+                        "Epochal API returned HTTP 401. Check EPOCHAL_API_KEY on the "
+                        f"SGLang server: {detail}"
+                    )
+                if response.status == 429 and self.is_keyless:
+                    raise EpochalClientError(
+                        f"Epochal keyless rate limit reached (HTTP 429): {detail} "
+                        "(Set EPOCHAL_API_KEY on the SGLang server for higher limits.)"
+                    )
                 raise EpochalClientError(
                     f"Epochal API request failed with status {response.status}: "
-                    f"{response_text}"
+                    f"{detail}"
                 )
             try:
                 return await response.json()

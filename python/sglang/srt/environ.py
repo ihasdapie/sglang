@@ -959,10 +959,12 @@ class Envs:
     # Tool calling and native web search
     # ===================================================================
     SGLANG_FORWARD_UNKNOWN_TOOLS = EnvBool(False)
-    # Native web search. Epochal is the default provider when EPOCHAL_API_KEY
-    # is set; Exa remains supported via EXA_API_KEY or
-    # SGLANG_WEB_SEARCH_PROVIDER=exa. Vendor BYOK credentials are kept as-is
-    # (not renamed to SGLANG_*) and marked secret so they are never exported.
+    # Native web search. Epochal is always the default provider and works out
+    # of the box via Epochal's keyless free tier when EPOCHAL_API_KEY is unset
+    # (set EPOCHAL_API_KEY for higher limits). Set SGLANG_WEB_SEARCH_PROVIDER=exa
+    # (with EXA_API_KEY) to use Exa explicitly, or SGLANG_WEB_SEARCH_PROVIDER=none
+    # to disable native web search. Vendor BYOK credentials are kept as-is (not
+    # renamed to SGLANG_*) and marked secret so they are never exported.
     SGLANG_WEB_SEARCH_PROVIDER = EnvStr(None)
     EPOCHAL_API_KEY = EnvStr(None, secret=True)
     SGLANG_EPOCHAL_NUM_RESULTS = EnvInt(10)

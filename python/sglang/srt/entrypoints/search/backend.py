@@ -15,6 +15,7 @@ from sglang.srt.environ import envs
 
 DEFAULT_WEB_SEARCH_PROVIDER = "epochal"
 SUPPORTED_WEB_SEARCH_PROVIDERS = ("epochal", "exa")
+DISABLED_WEB_SEARCH_PROVIDERS = frozenset({"none", "off", "disabled"})
 
 
 class BrowserSearchBackend(Protocol):
@@ -35,52 +36,61 @@ class BrowserSearchBackend(Protocol):
     async def close(self) -> None: ...
 
 
+def _normalized_provider() -> str | None:
+    raw_provider = envs.SGLANG_WEB_SEARCH_PROVIDER.get()
+    if raw_provider is None:
+        return None
+    provider = raw_provider.strip().lower()
+    return provider or None
+
+
+def _clean_env(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
 def has_native_web_search_config() -> bool:
-    """Return True if any native web search provider or API key is configured."""
-    return bool(
-        envs.SGLANG_WEB_SEARCH_PROVIDER.get()
-        or envs.EPOCHAL_API_KEY.get()
-        or envs.EXA_API_KEY.get()
-    )
+    """Return True unless native web search is explicitly disabled.
+
+    Epochal supports keyless free-tier access out of the box when no API key is
+    set. Set ``SGLANG_WEB_SEARCH_PROVIDER=none`` (or ``off`` / ``disabled``) to
+    disable native web search.
+    """
+    return _normalized_provider() not in DISABLED_WEB_SEARCH_PROVIDERS
 
 
 def create_web_search_backend() -> BrowserSearchBackend | None:
     """Instantiate the configured web search backend.
 
-    Epochal is the primary/default provider: when ``SGLANG_WEB_SEARCH_PROVIDER``
-    is unset, ``EPOCHAL_API_KEY`` is checked first and ``EXA_API_KEY`` serves as
-    the fallback so existing Exa deployments keep working unchanged.
+    Epochal is always the default provider: when ``SGLANG_WEB_SEARCH_PROVIDER``
+    is unset (or ``epochal``), ``EpochalClient`` is used — with
+    ``EPOCHAL_API_KEY`` if set, or Epochal's keyless free tier
+    (``x-api-key: keyless``) otherwise, without falling back to Exa.
+
+    Set ``SGLANG_WEB_SEARCH_PROVIDER=exa`` (with ``EXA_API_KEY``) to select Exa
+    explicitly, or ``SGLANG_WEB_SEARCH_PROVIDER=none`` (``off`` / ``disabled``)
+    to disable native web search.
     """
-    raw_provider = envs.SGLANG_WEB_SEARCH_PROVIDER.get()
-    provider = raw_provider.strip().lower() if raw_provider else None
+    provider = _normalized_provider() or DEFAULT_WEB_SEARCH_PROVIDER
+
+    if provider in DISABLED_WEB_SEARCH_PROVIDERS:
+        return None
 
     if provider == "epochal":
-        api_key = envs.EPOCHAL_API_KEY.get()
-        if not api_key:
-            raise ValueError(
-                "EPOCHAL_API_KEY is required when SGLANG_WEB_SEARCH_PROVIDER=epochal"
-            )
-        return EpochalClient(api_key, config=EpochalSearchConfig.from_env())
+        return EpochalClient(
+            _clean_env(envs.EPOCHAL_API_KEY.get()),
+            config=EpochalSearchConfig.from_env(),
+        )
 
     if provider == "exa":
-        api_key = envs.EXA_API_KEY.get()
+        api_key = _clean_env(envs.EXA_API_KEY.get())
         if not api_key:
             raise ValueError(
                 "EXA_API_KEY is required when SGLANG_WEB_SEARCH_PROVIDER=exa"
             )
         return ExaClient(api_key, config=ExaSearchConfig.from_env())
 
-    if provider is not None:
-        choices = ", ".join(repr(p) for p in SUPPORTED_WEB_SEARCH_PROVIDERS)
-        raise ValueError(f"SGLANG_WEB_SEARCH_PROVIDER must be one of {choices}")
-
-    # Auto-select when SGLANG_WEB_SEARCH_PROVIDER is unset: Epochal first, then Exa.
-    epochal_key = envs.EPOCHAL_API_KEY.get()
-    if epochal_key:
-        return EpochalClient(epochal_key, config=EpochalSearchConfig.from_env())
-
-    exa_key = envs.EXA_API_KEY.get()
-    if exa_key:
-        return ExaClient(exa_key, config=ExaSearchConfig.from_env())
-
-    return None
+    choices = ", ".join(repr(p) for p in (*SUPPORTED_WEB_SEARCH_PROVIDERS, "none"))
+    raise ValueError(f"SGLANG_WEB_SEARCH_PROVIDER must be one of {choices}")

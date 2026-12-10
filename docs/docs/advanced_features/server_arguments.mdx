@@ -1271,7 +1271,7 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--tool-server`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Either 'demo' or a comma-separated list of tool server urls to use for the model. External tool servers take precedence over native web search. Native GPT-OSS `web_search` defaults to Epochal when `EPOCHAL_API_KEY` is set, and also supports Exa via `EXA_API_KEY` (override selection with `SGLANG_WEB_SEARCH_PROVIDER=epochal|exa`).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Either 'demo' or a comma-separated list of tool server urls to use for the model. External tool servers take precedence over native web search. Native GPT-OSS `web_search` defaults to Epochal and works out of the box via Epochal's free keyless tier when `EPOCHAL_API_KEY` is unset (set `EPOCHAL_API_KEY` for higher limits). Exa requires explicit `SGLANG_WEB_SEARCH_PROVIDER=exa` with `EXA_API_KEY`; set `SGLANG_WEB_SEARCH_PROVIDER=none` to disable native web search.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: str</td>
     </tr>

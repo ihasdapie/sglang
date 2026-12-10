@@ -3,6 +3,7 @@
 
 from sglang.srt.entrypoints.search.backend import (
     DEFAULT_WEB_SEARCH_PROVIDER,
+    DISABLED_WEB_SEARCH_PROVIDERS,
     SUPPORTED_WEB_SEARCH_PROVIDERS,
     BrowserSearchBackend,
     create_web_search_backend,
@@ -22,6 +23,7 @@ from sglang.srt.entrypoints.search.exa_client import (
 __all__ = [
     "BrowserSearchBackend",
     "DEFAULT_WEB_SEARCH_PROVIDER",
+    "DISABLED_WEB_SEARCH_PROVIDERS",
     "EpochalClient",
     "EpochalClientError",
     "EpochalSearchConfig",

@@ -527,9 +527,12 @@ class OpenAIServingResponses(OpenAIServingChat):
             and not self.supports_browsing
         ):
             return self.create_error_response(
-                "web_search requires a browser backend. Set EPOCHAL_API_KEY on the "
-                "SGLang server to enable native Epochal web search "
-                "(https://console.epochal.com/keys), set EXA_API_KEY for Exa, or "
+                "web_search requires a browser backend. Native Epochal web search "
+                "works without an API key by default (unset "
+                "SGLANG_WEB_SEARCH_PROVIDER or set SGLANG_WEB_SEARCH_PROVIDER=epochal, "
+                "optionally with EPOCHAL_API_KEY from "
+                "https://console.epochal.com/keys for higher limits), set "
+                "SGLANG_WEB_SEARCH_PROVIDER=exa with EXA_API_KEY for Exa, or "
                 "configure a browser MCP tool server."
             )
 
